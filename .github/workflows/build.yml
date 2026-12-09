@@ -2,8 +2,8 @@ name: Build Android APK
 
 # Always builds a SIGNED RELEASE apk.
 # - FIRST run (no keystore secrets yet): a keystore is generated, the apk is signed with it, and a
-#   second artifact "nox-nudge-secrets-to-copy" is uploaded. Copy its 4 values into
-#   Settings > Secrets and variables > Actions, then delete that artifact.
+#   second artifact "nox-nudge-secrets-to-copy" is uploaded. Copy KEYSTORE_BASE64 and
+#   KEYSTORE_PASSWORD into Settings > Secrets and variables > Actions, then delete that artifact.
 # - Every later run: the secrets are used, nothing is generated, and the new apk installs as an
 #   update over the previous one (same signing key).
 on:
@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '' && secrets.KEY_ALIAS != '' && secrets.KEY_PASSWORD != '' }}
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -126,8 +126,6 @@ jobs:
           # base64 -w0 = a single line, no wrapping. printf '%s' = no trailing newline.
           printf '%s' "$(base64 -w0 "$OUTD/nox-nudge-release.jks")" > "$OUTD/KEYSTORE_BASE64.txt"
           printf '%s' "$PASS"  > "$OUTD/KEYSTORE_PASSWORD.txt"
-          printf '%s' "$PASS"  > "$OUTD/KEY_PASSWORD.txt"
-          printf '%s' "$ALIAS" > "$OUTD/KEY_ALIAS.txt"
           # Sanity check: the base64 decodes back to a keystore that opens with the password.
           base64 -d "$OUTD/KEYSTORE_BASE64.txt" > "$RUNNER_TEMP/check.jks"
           keytool -list -keystore "$RUNNER_TEMP/check.jks" -storepass "$PASS" 2>/dev/null | grep -q "$ALIAS"
@@ -145,14 +143,17 @@ jobs:
           JKS="$RUNNER_TEMP/release.jks"
           if [ "$HAS_KEYSTORE" = "true" ]; then
             printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$JKS"
+            KEYSTORE_PASSWORD=$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d ' \r\n')
           else
             OUTD="$RUNNER_TEMP/secrets-out"
             cp "$OUTD/nox-nudge-release.jks" "$JKS"
             KEYSTORE_PASSWORD=$(cat "$OUTD/KEYSTORE_PASSWORD.txt")
-            KEY_PASSWORD=$(cat "$OUTD/KEY_PASSWORD.txt")
-            KEY_ALIAS=$(cat "$OUTD/KEY_ALIAS.txt")
-            export KEYSTORE_PASSWORD KEY_PASSWORD KEY_ALIAS
           fi
+          # KEY_ALIAS and KEY_PASSWORD secrets are OPTIONAL. Defaults match the generated keystore:
+          # alias "noxnudge", and key password = keystore password.
+          KEY_ALIAS=$(printf '%s' "${KEY_ALIAS:-noxnudge}" | tr -d ' \r\n')
+          KEY_PASSWORD=$(printf '%s' "${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" | tr -d ' \r\n')
+          export KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           OUT=android/app/build/outputs/apk/release
           UNSIGNED=$(ls $OUT/*-unsigned.apk | head -1)
