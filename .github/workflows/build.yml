@@ -28,7 +28,12 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - uses: android-actions/setup-android@v3
+      # GitHub's ubuntu runners already ship the Android SDK (ANDROID_HOME). We only accept licenses
+      # so Gradle can fetch any missing platform / build-tools itself.
+      - name: Accept Android SDK licenses
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
