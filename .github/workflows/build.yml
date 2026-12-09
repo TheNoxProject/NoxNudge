@@ -1,1 +1,150 @@
+name: Build Android APK
 
+# Always builds a SIGNED RELEASE apk.
+# - FIRST run (no keystore secrets yet): a keystore is generated, the apk is signed with it, and a
+#   second artifact "nox-nudge-secrets-to-copy" is uploaded. Copy its 4 values into
+#   Settings > Secrets and variables > Actions, then delete that artifact.
+# - Every later run: the secrets are used, nothing is generated, and the new apk installs as an
+#   update over the previous one (same signing key).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '' && secrets.KEY_ALIAS != '' && secrets.KEY_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Offline guard (fail if app code or built pages reference the network)
+        run: |
+          # 1) Your own source must not use any network API.
+          if grep -rEn "fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|serviceWorker|https?://" src --include=*.ts --include=*.tsx; then
+            echo "::error::Network API or URL found in src/"; exit 1
+          fi
+          # 2) Built HTML/CSS must not load anything remote.
+          if grep -rEn "url\(['\"]?https?:|@import +['\"]?https?:|(src|href)=['\"]https?:" dist --include=*.html --include=*.css; then
+            echo "::error::Remote resource referenced in dist/"; exit 1
+          fi
+          echo "Offline guard passed."
+
+      - name: Add Android platform
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+
+      - name: Generate icons and splash screens
+        run: npx @capacitor/assets generate --android --iconBackgroundColor '#000000' --iconBackgroundColorDark '#000000' --splashBackgroundColor '#000000' --splashBackgroundColorDark '#000000'
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Patch AndroidManifest (notifications on, internet off)
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          # Fully offline: remove the INTERNET permission (the app loads from local assets only).
+          sed -i '/android.permission.INTERNET/d' "$MANIFEST"
+          # Notification / alarm permissions.
+          for P in POST_NOTIFICATIONS SCHEDULE_EXACT_ALARM RECEIVE_BOOT_COMPLETED; do
+            grep -q "android.permission.$P" "$MANIFEST" || sed -i "s#</manifest>#    <uses-permission android:name=\"android.permission.$P\" />\n</manifest>#" "$MANIFEST"
+          done
+          # Disable cloud backup / device transfer of app data (privacy-first).
+          sed -i 's#android:allowBackup="true"#android:allowBackup="false"#' "$MANIFEST"
+          cat "$MANIFEST"
+
+      - name: Build release APK (unsigned)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Generate keystore (first run only, when secrets are missing)
+        if: env.HAS_KEYSTORE != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/secrets-out"
+          OUTD="$RUNNER_TEMP/secrets-out"
+          # Letters and digits only, so nothing breaks when copy-pasting.
+          PASS=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 28)
+          ALIAS=noxnudge
+          keytool -genkeypair -storetype PKCS12 \
+            -keystore "$OUTD/nox-nudge-release.jks" \
+            -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=Priyam Rai, OU=Nox Nudge, O=Nox Nudge, C=IN" >/dev/null 2>&1
+          # base64 -w0 = a single line, no wrapping. printf '%s' = no trailing newline.
+          printf '%s' "$(base64 -w0 "$OUTD/nox-nudge-release.jks")" > "$OUTD/KEYSTORE_BASE64.txt"
+          printf '%s' "$PASS"  > "$OUTD/KEYSTORE_PASSWORD.txt"
+          printf '%s' "$PASS"  > "$OUTD/KEY_PASSWORD.txt"
+          printf '%s' "$ALIAS" > "$OUTD/KEY_ALIAS.txt"
+          # Sanity check: the base64 decodes back to a keystore that opens with the password.
+          base64 -d "$OUTD/KEYSTORE_BASE64.txt" > "$RUNNER_TEMP/check.jks"
+          keytool -list -keystore "$RUNNER_TEMP/check.jks" -storepass "$PASS" 2>/dev/null | grep -q "$ALIAS"
+          rm -f "$RUNNER_TEMP/check.jks"
+          echo "Keystore generated. Values are in the artifact only, not in this log."
+
+      - name: Align and sign release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          JKS="$RUNNER_TEMP/release.jks"
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$JKS"
+          else
+            OUTD="$RUNNER_TEMP/secrets-out"
+            cp "$OUTD/nox-nudge-release.jks" "$JKS"
+            KEYSTORE_PASSWORD=$(cat "$OUTD/KEYSTORE_PASSWORD.txt")
+            KEY_PASSWORD=$(cat "$OUTD/KEY_PASSWORD.txt")
+            KEY_ALIAS=$(cat "$OUTD/KEY_ALIAS.txt")
+            export KEYSTORE_PASSWORD KEY_PASSWORD KEY_ALIAS
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          OUT=android/app/build/outputs/apk/release
+          UNSIGNED=$(ls $OUT/*-unsigned.apk | head -1)
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$OUT/aligned.apk"
+          "$BT/apksigner" sign --ks "$JKS" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$OUT/NoxNudge.apk" "$OUT/aligned.apk"
+          "$BT/apksigner" verify --verbose "$OUT/NoxNudge.apk"
+          rm -f "$JKS" "$OUT/aligned.apk" "$UNSIGNED"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nox-nudge-apk
+          path: android/app/build/outputs/apk/release/NoxNudge.apk
+
+      - name: Upload secrets to copy (first run only)
+        if: env.HAS_KEYSTORE != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nox-nudge-secrets-to-copy
+          path: ${{ runner.temp }}/secrets-out/
+          retention-days: 1
+          if-no-files-found: error
