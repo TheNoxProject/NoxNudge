@@ -96,7 +96,7 @@ jobs:
           # Fully offline: remove the INTERNET permission (the app loads from local assets only).
           sed -i '/android.permission.INTERNET/d' "$MANIFEST"
           # Notification / alarm permissions.
-          for P in POST_NOTIFICATIONS SCHEDULE_EXACT_ALARM RECEIVE_BOOT_COMPLETED; do
+          for P in POST_NOTIFICATIONS SCHEDULE_EXACT_ALARM USE_EXACT_ALARM RECEIVE_BOOT_COMPLETED VIBRATE WAKE_LOCK; do
             grep -q "android.permission.$P" "$MANIFEST" || sed -i "s#</manifest>#    <uses-permission android:name=\"android.permission.$P\" />\n</manifest>#" "$MANIFEST"
           done
           # Disable cloud backup / device transfer of app data (privacy-first).
