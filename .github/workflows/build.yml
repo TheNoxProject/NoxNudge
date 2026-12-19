@@ -99,9 +99,21 @@ jobs:
           for P in POST_NOTIFICATIONS SCHEDULE_EXACT_ALARM USE_EXACT_ALARM RECEIVE_BOOT_COMPLETED VIBRATE WAKE_LOCK; do
             grep -q "android.permission.$P" "$MANIFEST" || sed -i "s#</manifest>#    <uses-permission android:name=\"android.permission.$P\" />\n</manifest>#" "$MANIFEST"
           done
+          # Make sure Android hands the Back button to the app's own layer-by-layer handler
+          # (predictive-back animations would bypass it).
+          grep -q "enableOnBackInvokedCallback" "$MANIFEST" || sed -i 's#<application#<application android:enableOnBackInvokedCallback="false"#' "$MANIFEST"
           # Disable cloud backup / device transfer of app data (privacy-first).
           sed -i 's#android:allowBackup="true"#android:allowBackup="false"#' "$MANIFEST"
           cat "$MANIFEST"
+
+      - name: Set app version (name from package.json, code from run number)
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          CODE=${{ github.run_number }}
+          GRADLE=android/app/build.gradle
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" "$GRADLE"
+          grep -nE "versionCode|versionName" "$GRADLE"
+          grep -q "versionName \"$VERSION\"" "$GRADLE" || { echo "::error::Could not set the app version in build.gradle"; exit 1; }
 
       - name: Build release APK (unsigned)
         working-directory: android
